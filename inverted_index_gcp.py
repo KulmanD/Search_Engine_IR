@@ -147,7 +147,7 @@ class InvertedIndex:
             from the object's state dictionary.
         """
         state = self.__dict__.copy()
-        del state['_posting_list']
+        state.pop('_posting_list', None)  # an index that was read from a file does not have it
         return state
 
     def posting_lists_iter(self):
@@ -190,6 +190,7 @@ class InvertedIndex:
                 locs = writer.write(b)
                 # save file locations to index
                 posting_locs[w].extend(locs)
+            writer.close()  # upload_to_gcp reads the file from disk, so write out what is still buffered
             writer.upload_to_gcp()
             InvertedIndex._upload_posting_locs(bucket_id, posting_locs, bucket_name)
         return bucket_id
