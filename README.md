@@ -50,7 +50,7 @@ Both are fixed in the code. The two modes have not been measured again yet.
 
 | Data in the bucket | Built by |
 |---|---|
-| `postings_gcp/`, the body index | A PySpark job that is not in this repository. 495,515 words and 1.05 billion postings, 5.9 GiB in 124 buckets. Words that appear in 50 articles or fewer are left out. |
+| `postings_gcp/`, the body index | `build_body_index.py`, a PySpark job. 495,515 words and 1.05 billion postings, 5.9 GiB in 124 buckets. Words that appear in 50 articles or fewer are left out. |
 | `artifacts/body_doc_norms.npz`, the TF-IDF vector length of every article | `prepare_body_index.py`. Run it after every indexing run. It also makes sure that `index.pkl` matches the posting files. |
 | `title_postings_gcp/`, the title index, and `artifacts/id2title.pickle` | `run_frontend_in_colab.ipynb`. The title index cells need the version of `inverted_index_gcp.py` in commit `d239b28`. |
 | `artifacts/pagerank.pickle`, `artifacts/pageview_aug2021.pickle`, `anchor_parts/` | Not in this repository. |
@@ -61,7 +61,7 @@ Both are fixed in the code. The two modes have not been measured again yet.
 |---|---|
 | `search_frontend.py` | The Flask server: loads the indexes, ranks, answers the endpoints |
 | `inverted_index_gcp.py` | The index format: writes and reads posting lists in Cloud Storage |
-| `prepare_body_index.py` | Prepares the body index, see above |
+| `build_body_index.py`, `prepare_body_index.py` | Build the body index, see above |
 | `run_frontend_in_colab.ipynb` | Builds the title index and runs the server in Colab |
 | `run_frontend_in_gcp.sh`, `startup_script_gcp.sh`, `systemd/` | Run the server on a Compute Engine VM |
 | `test_search_frontend.py` | Tests |

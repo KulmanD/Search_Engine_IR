@@ -11,6 +11,7 @@ import pytest
 from google.cloud import storage
 from werkzeug.test import Client
 
+import build_body_index
 import inverted_index_gcp
 import prepare_body_index
 import search_frontend as se
@@ -183,3 +184,10 @@ def test_anchor_search_loads_its_routing_table(bucket, monkeypatch):
     monkeypatch.setattr(se, "ENABLE_ANCHOR", True)
     monkeypatch.setattr(se, "_anchor_fetch_posting", lambda part_id, _term: {0: [(7, 1)], 2: [(3, 1), (7, 4)]}[part_id])
     assert ids("/search_anchor", query="whale") == [7, 3]
+
+
+def test_articles_and_queries_are_split_into_the_same_words():
+    text = "The Category: rock'n'roll and e-mail, #tag @user naïve WHALES whales 1666 U.S. two"
+    counts = {term: tf for term, (_doc_id, tf) in build_body_index.word_count(text, 7)}
+    assert counts == Counter(se.tokenize(text))
+    assert counts["whales"] == 2
