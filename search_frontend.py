@@ -1,5 +1,6 @@
 from flask import Flask, request, jsonify
 
+import io
 import math
 import pickle
 import re
@@ -7,6 +8,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 import os
 import nltk
+import numpy as np
 from nltk.corpus import stopwords
 from google.cloud import storage
 
@@ -32,12 +34,14 @@ BUCKET_NAME = "information-retrival-ex3"
 ENABLE_ANCHOR = os.getenv("ENABLE_ANCHOR", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 # set env USE_COMBINED_SEARCH=1 to enable the experimental combined body+title+pr search.
-# default is OFF because on the provided train set it hurts MAP@10 vs title-only baseline.
+# default is OFF: it has not been measured since the body scores were fixed (see README).
 USE_COMBINED_SEARCH = os.getenv("USE_COMBINED_SEARCH", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 # body
 BODY_BASE_DIR = "postings_gcp"  # gs://BUCKET/postings_gcp/...
 BODY_INDEX = None  # InvertedIndex
+BODY_NORMS_BLOB = "artifacts/body_doc_norms.npz"  # written by prepare_body_index.py
+BODY_NORMS = None  # (sorted doc ids, norm of each doc), empty if the file does not exist
 
 # title
 TITLE_BASE_DIR = "title_postings_gcp/title_postings_gcp"
@@ -53,7 +57,7 @@ TERM2BITS = None  # dict[str,int] term -> uint64 bitset
 # global artifacts
 ID2TITLE_BLOB = "artifacts/id2title.pickle"
 PAGERANK_BLOB = "artifacts/pagerank.pickle"
-PAGEVIEW_BLOB = "artifacts/pageview_aug2021.pickle" #wasnt very usefully to us after all
+PAGEVIEW_BLOB = "artifacts/pageview_aug2021.pickle"
 
 ID2TITLE = None  # dict[int,str]
 PAGERANK = None  # dict or list
@@ -103,13 +107,18 @@ def _gcs_client():
     return storage.Client()
 
 
-def _gcs_download_pickle(blob_path: str):
+def _gcs_download_bytes(blob_path: str):
     c = _gcs_client()
     b = c.bucket(BUCKET_NAME)
     blob = b.blob(blob_path)
     if not blob.exists():
         return None
-    return pickle.loads(blob.download_as_bytes())
+    return blob.download_as_bytes()
+
+
+def _gcs_download_pickle(blob_path: str):
+    data = _gcs_download_bytes(blob_path)
+    return None if data is None else pickle.loads(data)
 
 
 def _gcs_list_pickles(prefix: str):
@@ -183,7 +192,7 @@ def _ensure_id2title_loaded():
 
 def _ensure_term2bits_loaded():
     global TERM2BITS
-    # anchor feature disabled -> never load term2parts [had high hopes for this :-( ]
+    # anchor feature disabled -> never load term2parts
     if not ENABLE_ANCHOR:
         if TERM2BITS is None:
             TERM2BITS = {}
@@ -210,6 +219,20 @@ def _load_body_index():
     print(f"[startup] loading body index: gs://{BUCKET_NAME}/{BODY_BASE_DIR}/{name}.pkl")
     BODY_INDEX = InvertedIndex.read_index(BODY_BASE_DIR, name, bucket_name=BUCKET_NAME)
 
+def _ensure_body_norms_loaded():
+    global BODY_NORMS
+    if BODY_NORMS is not None:
+        return
+    data = _gcs_download_bytes(BODY_NORMS_BLOB)
+    if data is None:
+        print(f"[startup] body norms not found: gs://{BUCKET_NAME}/{BODY_NORMS_BLOB} "
+              "(ranking by plain TF-IDF, run prepare_body_index.py for cosine similarity)")
+        BODY_NORMS = ()
+        return
+    with np.load(io.BytesIO(data)) as f:
+        BODY_NORMS = (f["doc_ids"], f["norms"])
+    print(f"[startup] loaded body norms: {len(BODY_NORMS[0]):,}")
+
 def _load_title_index():
     global TITLE_INDEX
     if TITLE_INDEX is not None:
@@ -233,9 +256,6 @@ def _auto_detect_index_name(base_dir: str):
             candidates.append(base[:-4])
     return candidates[0] if candidates else None
 
-# doc2part should have been useful assign docs to parts, or sometimes for optimizations.
-# In our current frontend code, it’s not used. our routing is term -> parts, not doc -> art.
-# shit idea, heavy on ram in run time
 def _doc_to_title(doc_id: int) -> str:
     if not ID2TITLE:
         return str(doc_id)
@@ -272,7 +292,6 @@ def _pv_of(doc_id: int) -> int:
 
         # sometimes the dict was created keyed by titles
         # fall back to title lookup (safe but slower, only used if ids not found)
-        #we simple but fast boi
         title = _doc_to_title(doc_id)
         if title in PAGEVIEW:
             try:
@@ -371,6 +390,53 @@ def _topk(score_dict, k: int):
     # stable: score desc, doc_id asc
     return sorted(score_dict.items(), key=lambda x: (-x[1], x[0]))[:k]
 
+
+def _body_scores(tokens):
+    """
+    TF-IDF cosine similarity between the query and every article body that contains one of its
+    terms, as {doc_id: score}. Needs BODY_INDEX.
+
+    The norm of an article has to cover all of its terms. Summing only the terms that match the
+    query gives every result of a one-word query the same score. The postings of the other terms
+    are never read here, so the norms are computed ahead of time by prepare_body_index.py.
+    Without that file the scores are plain TF-IDF, scaled so that the best article gets 1.
+    """
+    N = _get_N_docs()
+    idf = {}
+    q_weights = {}
+    for t, tf in Counter(tokens).items():
+        df = BODY_INDEX.df.get(t, 0)
+        if df <= 0:
+            continue
+        idf[t] = math.log10(N / df)
+        q_weights[t] = (tf / len(tokens)) * idf[t]
+    q_norm = math.sqrt(sum(w * w for w in q_weights.values()))
+    if q_norm <= 0.0:
+        return {}
+
+    dots = defaultdict(float)
+    for t, wq in q_weights.items():
+        try:
+            pl = BODY_INDEX.read_a_posting_list(BODY_BASE_DIR, t, bucket_name=BUCKET_NAME)
+        except Exception:
+            continue
+        for doc_id, tf in pl:
+            dots[doc_id] += wq * (1.0 + math.log10(tf)) * idf[t]
+    if not dots:
+        return {}
+
+    doc_ids = np.fromiter(dots, dtype=np.uint32, count=len(dots))
+    scores = np.fromiter(dots.values(), dtype=np.float64, count=len(dots))
+    _ensure_body_norms_loaded()
+    if BODY_NORMS:
+        known_ids, norms = BODY_NORMS
+        pos = np.searchsorted(known_ids, doc_ids).clip(max=len(known_ids) - 1)
+        # an article without a norm is newer than the norms file: rank it last
+        scores /= q_norm * np.where(known_ids[pos] == doc_ids, norms[pos], np.inf)
+    else:
+        scores /= scores.max()
+    return dict(zip(doc_ids.tolist(), scores.tolist()))
+
 @app.route("/search")
 def search():
     ''' Returns up to a 100 of your best search results for the query. This is
@@ -405,10 +471,8 @@ def search():
     if not tokens:
         return jsonify(res)
 
-    # default: title-only baseline
-    # ------------------------------
-    # we keep the combined logic below for the report/experimentation, but the title-only
-    # baseline is the best-performing method on the provided train set (MAP@10 ~ 0.2167).
+    # default: rank by title matches, break ties by pagerank and then page views.
+    # best result measured on the train set (MAP@10 0.2748, or 0.2167 without the tie-breaks)
     if not USE_COMBINED_SEARCH:
         q_terms = set(tokens)
         match_counts = defaultdict(int)
@@ -442,9 +506,7 @@ def search():
         ranked = sorted(match_counts.items(), key=_key)[:100]
         return jsonify([(int(doc_id), _doc_to_title(int(doc_id))) for doc_id, _c in ranked])
 
-    # #@#@ experimental #@#@   --- > combined search
-    # this logic is preserved for the report, but must be explicitly enabled with
-    # USE_COMBINED_SEARCH=1.
+    # experimental: combined search, enabled with USE_COMBINED_SEARCH=1
     # make sure body index is loaded (only needed in combined mode)
     if BODY_INDEX is None:
         _load_body_index()
@@ -455,40 +517,7 @@ def search():
     _ensure_pagerank_loaded()
 
     # body tfidf cosine
-    q_tf = Counter(tokens)
-    N = _get_N_docs()
-    q_weights = {}
-    for t, tf in q_tf.items():
-        df = BODY_INDEX.df.get(t, 0)
-        if df <= 0:
-            continue
-        idf = math.log10(N / df)
-        q_weights[t] = (tf / len(tokens)) * idf
-    body_scores = defaultdict(float)
-    body_doc_sq = defaultdict(float)
-    for t, wq in q_weights.items():
-        try:
-            pl = BODY_INDEX.read_a_posting_list(BODY_BASE_DIR, t, bucket_name=BUCKET_NAME)
-        except Exception:
-            continue
-        df = BODY_INDEX.df.get(t, 0)
-        if df <= 0:
-            continue
-        idf = math.log10(N / df)
-        for doc_id, tf in pl:
-            wd = (1.0 + math.log10(tf)) * idf
-            body_scores[doc_id] += wq * wd
-            body_doc_sq[doc_id] += wd * wd
-    q_norm = math.sqrt(sum(w * w for w in q_weights.values()))
-    if q_norm > 0.0:
-        for doc_id in list(body_scores.keys()):
-            d_norm = math.sqrt(body_doc_sq.get(doc_id, 0.0))
-            if d_norm > 0.0:
-                body_scores[doc_id] /= (q_norm * d_norm)
-            else:
-                body_scores[doc_id] = 0.0
-
-    body_top = _topk(body_scores, 200)
+    body_top = _topk(_body_scores(tokens), 200)
     cand = set(doc_id for doc_id, _ in body_top)
     title_scores = defaultdict(float)
     q_terms = set(tokens)
@@ -525,7 +554,6 @@ def search():
                         anchor_scores[doc_id] += 1.0
 
     # weights (tunable via env vars so we can test without editing code)
-    # defaults keep behavior identical unless we explicitly set our env variavbles.
     W_BODY = _env_float("W_BODY", 1.0)
     W_TITLE = _env_float("W_TITLE", 0.25)
     W_ANCHOR = _env_float("W_ANCHOR", 0.20) if ENABLE_ANCHOR else 0.0
@@ -583,47 +611,7 @@ def search_body():
     tokens = tokenize(query) # split the query into tokens using our helper function
     if not tokens:
         return jsonify(res)
-    q_tf = Counter(tokens)
-    N = _get_N_docs()
-    q_weights = {}
-    for t, tf in q_tf.items():
-        df = BODY_INDEX.df.get(t, 0)
-        if df <= 0:
-            continue
-        idf = math.log10(N / df)
-        q_weights[t] = (tf / len(tokens)) * idf
-    if not q_weights:
-        return jsonify(res)
-    scores = defaultdict(float)
-    doc_sq = defaultdict(float)
-    for t, wq in q_weights.items():
-        try:
-            # fetch the list of documents that contain this word
-            pl = BODY_INDEX.read_a_posting_list(BODY_BASE_DIR, t, bucket_name=BUCKET_NAME)
-        except Exception:
-            continue
-        df = BODY_INDEX.df.get(t, 0)
-        if df <= 0:
-            continue
-        idf = math.log10(N / df)
-        # look at every dcument that has this query word
-        for doc_id, tf in pl:
-            wd = (1.0 + math.log10(tf)) * idf
-            scores[doc_id] += wq * wd
-            doc_sq[doc_id] += wd * wd
-
-    # calculate the length of the query vector
-    q_norm = math.sqrt(sum(w * w for w in q_weights.values()))
-    if q_norm <= 0.0:
-        return jsonify(res)
-    # normalize the scores for every document we found
-    for doc_id in list(scores.keys()):
-        d_norm = math.sqrt(doc_sq.get(doc_id, 0.0))
-        if d_norm > 0.0:
-            scores[doc_id] /= (q_norm * d_norm)
-        else:
-            scores[doc_id] = 0.0
-    top = _topk(scores, 100)
+    top = _topk(_body_scores(tokens), 100)
     # return the results as a list of (id, title) tuples
     return jsonify([(int(doc_id), _doc_to_title(int(doc_id))) for doc_id, _ in top])
     # END SOLUTION
@@ -719,6 +707,7 @@ def search_anchor():
 
     # BEGIN SOLUTION
     _ensure_id2title_loaded()
+    _ensure_term2bits_loaded()
     tokens = tokenize(query)
     if not tokens:
         return jsonify(res)

@@ -1,116 +1,95 @@
 # Information Retrieval Search Engine on Wikipedia Corpus
 
+A search engine over the full English Wikipedia (6,348,910 articles). The body index is built with
+PySpark on Google Cloud Dataproc. All indexes are stored in Cloud Storage and served by a Flask API.
 
-## Overview
-This project implements a functional, testable search engine over the full English Wikipedia corpus.
+Final project of the Information Retrieval course at Ben-Gurion University (winter 2025-2026), done
+by a team of two. The course staff provided the original `inverted_index_gcp.py` and the templates
+of the server, the Colab notebook and the deployment scripts.
 
-The system allows querying the corpus using different retrieval strategies (title, body, anchor text, PageRank).
-**NOTE:** what is used for search is limited due to performance measures.
+## Endpoints
 
----
-The service is accessible via:
----
-`http://35.222.160.75:8080`
+| Endpoint | Returns |
+|---|---|
+| `GET /search?query=...` | Top 100 articles by number of distinct query words in the title. Ties are broken by PageRank, then by page views. |
+| `GET /search_title?query=...` | All articles with a query word in the title, by number of distinct query words. |
+| `GET /search_body?query=...` | Top 100 articles by TF-IDF cosine similarity between the query and the article body. |
+| `GET /search_anchor?query=...` | All articles with a query word in the text of links to them, by number of query words. Off by default. |
+| `POST /get_pagerank` | PageRank of every article id in a JSON list. |
+| `POST /get_pageview` | Page views in August 2021 of every article id in a JSON list. |
 
-## Implemented Endpoints
+The search endpoints return a JSON list of `[article id, title]`.
 
-### `/search`
-The **main retrieval endpoint used for grading**.
+Two environment variables turn on the experimental parts:
 
-Based on empirical evaluation, this endpoint defaults to a title baseline with page rank tiebreaker, which achieved the best effectiveness on the provided training queries.
+- `USE_COMBINED_SEARCH=1` makes `/search` add up body similarity, title matches and PageRank.
+- `ENABLE_ANCHOR=1` turns on the anchor text index, for `/search_anchor` and the combined search.
+  The index is split into 60 parts. A table says which parts contain a word, and only those are
+  read, in parallel. It is off by default because it made the VM run out of memory.
 
-**Behavior:**
-- Ranks documents by the number of distinct query terms appearing in the title
-- upon a tie we choose based on the page rank
-- Returns the top 100 results
-- Deterministic, fast, and stable
+## Results
 
-**Ratsionale:**
-Offline evaluation showed that the title method significantly outperformed body based and combined approaches in MAP@10, while also providing much faster and higher stability.
+MAP@10 on the 30 queries in `queries_train.json`:
 
-**Experimental combined retrieval** (body TF IDF + title boost + PageRank + optional anchor) is preserved in the codebase and can be enabled explicitly using a runtime flag:
-```ini
-Environment=USE_COMBINED_SEARCH=1
-```
-By default, this flag is disabled to ensure optimal quality and efficiency during grading.
-
----
-### `/search_title`
-Returns all documents whose title contains at least one query term, ranked by the number of distinct query words appearing in the title.
-
-- Example: `/search_title?query=haifa`
----
-
-### `/search_body`
-Returns up to 100 documents ranked using TF-IDF cosine similarity over article bodies only. 
-This endpoint is provided for completeness and experimentation. In offline evaluation, body-only TF-IDF without document-length normalization (BM25) yielded very low effectiveness on the training set, and is therefore not used in the final `/search` endpoint.
-
----
-### `/search_anchor`
-Returns all documents ranked by the number of query words appearing in anchor text linking to the page.
-<br> This endpoint exists for completeness and experimentation, but anchor usage is disabled by default (see below).
-
----
-### `/get_pagerank`
-POST endpoint returning PageRank values for a list of document IDs.
-
----
-### `/get_pageview`
-POST endpoint returning August-2021 pageview counts (optional signal).
-- PageView (August 2021) was successfully loaded and used as a tie break signal only in the main /search 
-.It was not used as a primary ranking signal.
----
-
-## Anchor Text Handling (Important)
-
-Anchor-based indexing and retrieval were **fully implemented**, including:
-- Sharded anchor inverted indexes
-- Term to part bitset routing
-- Parallel shard fetching
-
-However, due to:
-- VM disk constraints
-- High I/O overhead
-- Inconsistent quality gains relative to cost
-- high RAM usage.
-
-**Anchor scoring is disabled by default using a runtime feature flag**, without deleting code or indexes.
-
-This ensures:
-- Reliability during grading
-- Preservation of experimental work 
-
-### Runtime Feature Flag
-Anchor usage is controlled via an environment variable in the systemd service:
-
-```ini
-Environment=ENABLE_ANCHOR=0
-```
----
-### Quality Evaluation
-### Evaluation Setup
-- **Queries:** `queries_train.json`
-- **Evaluation method:** offline evaluation
-
-### Results (MAP@10 on training set)
-
-| Endpoint        | MAP@10 |
-|-----------------|--------|
+| Endpoint | MAP@10 |
+|---|---|
+| `/search` | 0.2748 |
 | `/search_title` | 0.2167 |
-| `/search_body`  | 0.0000 |
-| `/search`       | 0.2748 |
 
-**NOTE:** The combined retrieval approach (`/search` with body + title + PageRank) was evaluated but resulted in significantly lower effectiveness (MAP@10 ≈ 0.0004). Consequently, the final `/search` endpoint uses the title baseline with page rank tiebreaker, which exceeds the required threshold (MAP@10 ≥ 0.1).
+`/search_body` and the combined search were measured at 0.0000 and about 0.0004, but two bugs made
+those results meaningless:
 
----
+- `index.pkl` came from a different indexing run than the posting files, so the server read the
+  postings of the wrong words.
+- The score was divided by the norm of the matching words instead of the whole article, which gave
+  every result of a one-word query the same score.
 
-## Notes on Experimental Features
+Both are fixed in the code. The two modes have not been measured again yet.
 
-Anchor based retrieval was fully implemented and evaluated, including sharded anchor indexes, term to part routing, and parallel part fetching.
+## How the data is built
 
-During testing, enabling anchor scoring caused severe memory pressure and I/O overhead on the VM, leading to repeated server instability and crashes (out of memory). Due to these results and the limited observed quality improvement, we decided to disable anchor usage by default via a runtime flag.
+| Data in the bucket | Built by |
+|---|---|
+| `postings_gcp/`, the body index | `build_body_index.py`, a PySpark job. 495,515 words and 1.05 billion postings, 5.9 GiB in 124 buckets. Words that appear in 50 articles or fewer are left out. |
+| `artifacts/body_doc_norms.npz`, the TF-IDF vector length of every article | `prepare_body_index.py`. Run it after every indexing run. It also makes sure that `index.pkl` matches the posting files. |
+| `title_postings_gcp/`, the title index, and `artifacts/id2title.pickle` | `run_frontend_in_colab.ipynb`. The title index cells need the version of `inverted_index_gcp.py` in commit `d239b28`. |
+| `artifacts/pagerank.pickle`, `artifacts/pageview_aug2021.pickle`, `anchor_parts/` | Not in this repository. |
 
-The full implementation was intentionally preserved in the codebase to document the attempted approach and support potential bonus consideration.
+## Files
+
+| File | Purpose |
+|---|---|
+| `search_frontend.py` | The Flask server: loads the indexes, ranks, answers the endpoints |
+| `inverted_index_gcp.py` | The index format: writes and reads posting lists in Cloud Storage |
+| `build_body_index.py`, `prepare_body_index.py` | Build the body index, see above |
+| `run_frontend_in_colab.ipynb` | Builds the title index and runs the server in Colab |
+| `run_frontend_in_gcp.sh`, `startup_script_gcp.sh`, `systemd/` | Run the server on a Compute Engine VM |
+| `test_search_frontend.py` | Tests |
+| `queries_train.json` | Training queries with their relevant article ids |
+
+## Running it
+
+The server reads the indexes from the bucket named in `BUCKET_NAME` and needs a Google Cloud login
+that has access to it. The original bucket and server are offline.
+
+```bash
+pip install flask nltk numpy pandas google-cloud-storage
+gcloud auth application-default login
+python search_frontend.py
+```
+
+It listens on port 8080. In another terminal:
+
+```bash
+curl "http://127.0.0.1:8080/search?query=great+fire+of+london"
+```
+
+The tests use a small index in memory and need no Google Cloud access:
+
+```bash
+pip install pytest
+python -m pytest
+```
 
 ## Quick VM Commands
 
@@ -122,4 +101,9 @@ gcloud compute instances start ir-frontend-1 --zone us-central1-c
 Connect to the VM:
 ```bash
 gcloud compute ssh ubuntu@ir-frontend-1 --zone us-central1-c --tunnel-through-iap
+```
+
+Stop the VM:
+```bash
+gcloud compute instances stop ir-frontend-1 --zone us-central1-c
 ```
