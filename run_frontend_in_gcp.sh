@@ -43,8 +43,8 @@ gcloud compute instances tail-serial-port-output $INSTANCE_NAME --zone $ZONE
 # Verify that the instance is running
 gcloud compute instances list --filter="name=$INSTANCE_NAME" --format="table(name,status,zone,EXTERNAL_IP)"
 
-# 4. Secure copy your app to the VM (assume search_frontend.py is available in the current directory)
-gcloud compute scp ./search_frontend.py \
+# 4. Secure copy your app to the VM (assume both files are available in the current directory)
+gcloud compute scp ./search_frontend.py ./inverted_index_gcp.py \
   ${GOOGLE_ACCOUNT_NAME}@${INSTANCE_NAME}:/home/${GOOGLE_ACCOUNT_NAME} \
   --zone ${ZONE}
 

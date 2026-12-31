@@ -34,7 +34,7 @@ BUCKET_NAME = "information-retrival-ex3"
 ENABLE_ANCHOR = os.getenv("ENABLE_ANCHOR", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 # set env USE_COMBINED_SEARCH=1 to enable the experimental combined body+title+pr search.
-# default is OFF because on the provided train set it hurts MAP@10 vs title-only baseline.
+# default is OFF: it has not been measured since the body scores were fixed (see README).
 USE_COMBINED_SEARCH = os.getenv("USE_COMBINED_SEARCH", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 # body
@@ -57,7 +57,7 @@ TERM2BITS = None  # dict[str,int] term -> uint64 bitset
 # global artifacts
 ID2TITLE_BLOB = "artifacts/id2title.pickle"
 PAGERANK_BLOB = "artifacts/pagerank.pickle"
-PAGEVIEW_BLOB = "artifacts/pageview_aug2021.pickle" #wasnt very usefully to us after all
+PAGEVIEW_BLOB = "artifacts/pageview_aug2021.pickle"
 
 ID2TITLE = None  # dict[int,str]
 PAGERANK = None  # dict or list
@@ -192,7 +192,7 @@ def _ensure_id2title_loaded():
 
 def _ensure_term2bits_loaded():
     global TERM2BITS
-    # anchor feature disabled -> never load term2parts [had high hopes for this :-( ]
+    # anchor feature disabled -> never load term2parts
     if not ENABLE_ANCHOR:
         if TERM2BITS is None:
             TERM2BITS = {}
@@ -256,9 +256,6 @@ def _auto_detect_index_name(base_dir: str):
             candidates.append(base[:-4])
     return candidates[0] if candidates else None
 
-# doc2part should have been useful assign docs to parts, or sometimes for optimizations.
-# In our current frontend code, it’s not used. our routing is term -> parts, not doc -> art.
-# shit idea, heavy on ram in run time
 def _doc_to_title(doc_id: int) -> str:
     if not ID2TITLE:
         return str(doc_id)
@@ -295,7 +292,6 @@ def _pv_of(doc_id: int) -> int:
 
         # sometimes the dict was created keyed by titles
         # fall back to title lookup (safe but slower, only used if ids not found)
-        #we simple but fast boi
         title = _doc_to_title(doc_id)
         if title in PAGEVIEW:
             try:
@@ -475,10 +471,8 @@ def search():
     if not tokens:
         return jsonify(res)
 
-    # default: title-only baseline
-    # ------------------------------
-    # we keep the combined logic below for the report/experimentation, but the title-only
-    # baseline is the best-performing method on the provided train set (MAP@10 ~ 0.2167).
+    # default: rank by title matches, break ties by pagerank and then page views.
+    # best result measured on the train set (MAP@10 0.2748, or 0.2167 without the tie-breaks)
     if not USE_COMBINED_SEARCH:
         q_terms = set(tokens)
         match_counts = defaultdict(int)
@@ -512,9 +506,7 @@ def search():
         ranked = sorted(match_counts.items(), key=_key)[:100]
         return jsonify([(int(doc_id), _doc_to_title(int(doc_id))) for doc_id, _c in ranked])
 
-    # #@#@ experimental #@#@   --- > combined search
-    # this logic is preserved for the report, but must be explicitly enabled with
-    # USE_COMBINED_SEARCH=1.
+    # experimental: combined search, enabled with USE_COMBINED_SEARCH=1
     # make sure body index is loaded (only needed in combined mode)
     if BODY_INDEX is None:
         _load_body_index()
@@ -562,7 +554,6 @@ def search():
                         anchor_scores[doc_id] += 1.0
 
     # weights (tunable via env vars so we can test without editing code)
-    # defaults keep behavior identical unless we explicitly set our env variavbles.
     W_BODY = _env_float("W_BODY", 1.0)
     W_TITLE = _env_float("W_TITLE", 0.25)
     W_ANCHOR = _env_float("W_ANCHOR", 0.20) if ENABLE_ANCHOR else 0.0
