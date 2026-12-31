@@ -176,3 +176,10 @@ def test_default_search_ranks_by_title_matches_then_pagerank_then_page_views(buc
     monkeypatch.setattr(se, "PAGERANK", {1: 0.5, 2: 9.0, 3: 0.5, 4: 0.5, 5: 0.1, 6: 0.2})
     monkeypatch.setattr(se, "PAGEVIEW", {1: 10, 2: 0, 3: 900, 4: 10, 5: 0, 6: 0})
     assert ids("/search", query="ocean whale") == [5, 2, 3, 1, 4, 6]
+
+
+def test_anchor_search_loads_its_routing_table(bucket, monkeypatch):
+    bucket[se.TERM2PARTS_BLOB] = pickle.dumps({"whale": 0b101})  # the term is in parts 0 and 2
+    monkeypatch.setattr(se, "ENABLE_ANCHOR", True)
+    monkeypatch.setattr(se, "_anchor_fetch_posting", lambda part_id, _term: {0: [(7, 1)], 2: [(3, 1), (7, 4)]}[part_id])
+    assert ids("/search_anchor", query="whale") == [7, 3]

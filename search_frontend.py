@@ -716,6 +716,7 @@ def search_anchor():
 
     # BEGIN SOLUTION
     _ensure_id2title_loaded()
+    _ensure_term2bits_loaded()
     tokens = tokenize(query)
     if not tokens:
         return jsonify(res)
